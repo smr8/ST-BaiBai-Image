@@ -73,7 +73,24 @@ function resolveTarget(target) {
   }
 }
 
-async function readBody(req) {
+/**
+ * 取请求体。
+ *
+ * ST 在加载插件之前就挂了 body-parser(server-main.js: `app.use(bodyParser.json())`),
+ * JSON 请求到这里时流已被读空、内容留在 req.body 里。此时再 `for await (req)` 只会拿到
+ * 空 body,转发出去上游就报 `invalid JSON request body`(实测症状:测试连接绿、一生图就 400)。
+ * 所以先看已解析的 req.body,不是对象时才退回读原始流(表单/二进制等它不接管的类型)。
+ */
+async function readBody(req, parsed) {
+  if (Buffer.isBuffer(parsed)) return parsed.length ? parsed : undefined;
+  if (typeof parsed === 'string') return parsed ? Buffer.from(parsed) : undefined;
+  if (parsed && typeof parsed === 'object') {
+    const contentType = String(req.headers['content-type'] || '');
+    if (contentType.includes('application/x-www-form-urlencoded')) {
+      return Buffer.from(new URLSearchParams(parsed).toString());
+    }
+    return Buffer.from(JSON.stringify(parsed));
+  }
   const chunks = [];
   for await (const chunk of req) chunks.push(chunk);
   return chunks.length ? Buffer.concat(chunks) : undefined;
@@ -116,7 +133,9 @@ async function init(router) {
     delete headers['x-nai-key'];
     if (naiKey) headers.authorization = `Bearer ${naiKey}`;
 
-    const body = await readBody(req);
+    // GET/HEAD 不能带 body:body-parser 对它们也会塞一个空对象,照转 fetch 会直接抛错
+    const canHaveBody = req.method !== 'GET' && req.method !== 'HEAD';
+    const body = canHaveBody ? await readBody(req, req.body) : undefined;
     const controller = new AbortController();
     req.on('close', () => controller.abort());
 
